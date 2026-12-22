@@ -64,7 +64,8 @@ def _read_pages(path: Path, documents: list[dict]) -> dict[tuple[str, int], str]
     page_ids: set[str] = set()
     lookup: dict[tuple[str, int], str] = {}
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        with path.open(encoding="utf-8") as stream:
+             lines = stream.readlines()
     except (OSError, UnicodeError) as exc:
         raise ExtractionError(f"Cannot read official Page ID registry {path}: {exc}") from exc
     if not lines:
