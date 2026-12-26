@@ -1,24 +1,28 @@
-"""CLI entry point for Task 04 TF-IDF Librarian search."""
+"""CLI entry point for Task 04/05 lexical Librarian search (BM25 or TF-IDF)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from src.rag_under_pressure.retrieval.schema import load_jsonl  # noqa: E402
-from src.rag_under_pressure.retrieval.tfidf import (  # noqa: E402
-    TfidfLibrarian,
-    write_results_jsonl,
+from src.rag_under_pressure.retrieval.bm25 import Bm25Librarian  # noqa: E402
+from src.rag_under_pressure.retrieval.normalization import (  # noqa: E402
+    atomic_write_text,
+    load_jsonl_strict,
+    load_questions_strict,
 )
+from src.rag_under_pressure.retrieval.tfidf import TfidfLibrarian  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Search NCERT Biology passages using TF-IDF and cosine similarity."
+        description="Search NCERT Biology passages using lexical BM25 or TF-IDF."
     )
     parser.add_argument(
         "--passages",
@@ -44,10 +48,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Question ID used when --query is provided (default: adhoc-001).",
     )
     parser.add_argument(
+        "--method",
+        choices=("bm25", "tfidf"),
+        default="bm25",
+        help="Lexical retrieval method (default: bm25).",
+    )
+    parser.add_argument(
         "--k",
         type=int,
-        default=3,
-        help="Maximum number of passages to return per question (default: 3).",
+        default=10,
+        help="Maximum number of passages to return per question (default: 10).",
+    )
+    parser.add_argument(
+        "--chunk-chars",
+        type=int,
+        default=0,
+        help="Optional chunk size in characters for BM25 passage splitting (0 disables splitting).",
+    )
+    parser.add_argument(
+        "--overlap-chars",
+        type=int,
+        default=0,
+        help="Optional character overlap between chunks when --chunk-chars > 0.",
     )
     parser.add_argument(
         "--output",
@@ -69,16 +91,32 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: --k must be >= 1, got {args.k}", file=sys.stderr)
         return 1
 
-    raw_passages = load_jsonl(args.passages)
-    librarian = TfidfLibrarian.from_passages(raw_passages)
-    print(f"Indexed passages: {librarian.passage_count} (K={args.k})")
+    t_index_start = time.perf_counter()
+    raw_passages = load_jsonl_strict(args.passages, allow_empty=True)
+    if args.method == "bm25":
+        librarian = Bm25Librarian.from_passages(
+            raw_passages,
+            chunk_chars=args.chunk_chars,
+            overlap_chars=args.overlap_chars,
+        )
+    else:
+        librarian = TfidfLibrarian.from_passages(raw_passages)
+    t_index_elapsed = time.perf_counter() - t_index_start
+
+    print(
+        f"Indexed passages: {librarian.passage_count} "
+        f"(method={args.method}, K={args.k}, index_time={t_index_elapsed:.4f}s)"
+    )
 
     if args.questions is not None:
-        raw_questions = load_jsonl(args.questions)
-        queries = [(q["question_id"], q["question"]) for q in raw_questions]
+        queries = load_questions_strict(args.questions)
     else:
+        if not args.question_id.strip():
+            print("ERROR: --question-id must be non-empty.", file=sys.stderr)
+            return 1
         queries = [(args.question_id, args.query)]
 
+    t_search_start = time.perf_counter()
     all_results = []
     for question_id, question_text in queries:
         hits = librarian.search(question_text, k=args.k, preview_chars=args.preview_chars)
@@ -95,10 +133,20 @@ def main(argv: list[str] | None = None) -> int:
                 f"| doc={hit.document_id} | pages=[{pages_str}]"
             )
             print(f"      preview: {hit.preview}")
+    t_search_elapsed = time.perf_counter() - t_search_start
+    print(f"\nSearch completed for {len(queries)} query/queries in {t_search_elapsed:.4f}s")
 
     if args.output is not None:
-        written = write_results_jsonl(all_results, args.output)
-        print(f"\nWrote {written} ranked result(s) to {args.output}")
+        lines = [
+            json.dumps(
+                {"question_id": qid, "passage_ids": [hit.passage_id for hit in hits]},
+                ensure_ascii=False,
+            )
+            for qid, hits in all_results
+        ]
+        payload = ("\n".join(lines) + "\n") if lines else ""
+        atomic_write_text(args.output, payload)
+        print(f"Wrote {len(lines)} ranked result(s) to {args.output}")
 
     return 0
 
